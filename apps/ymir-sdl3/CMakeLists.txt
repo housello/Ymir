@@ -18,6 +18,8 @@ add_executable(ymir-sdl3
     src/app/rom_manager.hpp
     src/app/settings.cpp
     src/app/settings.hpp
+    src/app/shader_downloader.cpp
+    src/app/shader_downloader.hpp
     src/app/settings_defaults.hpp
     src/app/shared_context.cpp
     src/app/shared_context.hpp
@@ -71,6 +73,8 @@ add_executable(ymir-sdl3
     src/app/services/screenshot_service.cpp
     src/app/services/screenshot_service.hpp
     src/app/services/screenshot_types.hpp
+    src/app/services/shader_pass.cpp
+    src/app/services/shader_pass.hpp
     src/app/services/update_checker_service.cpp
     src/app/services/update_checker_service.hpp
     src/app/services/mouse_capture_service.cpp
@@ -101,6 +105,10 @@ add_executable(ymir-sdl3
     src/app/services/gfx/gfx_context_impls.hpp
     src/app/services/gfx/gfx_context_specs.hpp
     src/app/services/gfx/gfx_gui_types.hpp
+    src/app/services/gfx/gfx_librashader_api.hpp
+    src/app/services/gfx/gfx_shader_chain.cpp
+    src/app/services/gfx/gfx_shader_chain.hpp
+    src/app/services/gfx/gfx_shader_chain_impls.hpp
     src/app/services/gfx/gfx_texture_id_manager.cpp
     src/app/services/gfx/gfx_texture_id_manager.hpp
     src/app/services/gfx/gfx_types.cpp
@@ -431,6 +439,8 @@ if (WIN32)
         src/app/services/gfx/gfx_context_spec_d3d12.hpp
         src/app/services/gfx/gfx_d3d_utils.cpp
         src/app/services/gfx/gfx_d3d_utils.hpp
+        src/app/services/gfx/gfx_shader_chain_d3d12.cpp
+        src/app/services/gfx/gfx_shader_chain_sdl_d3d11.cpp
     )
 endif ()
 
@@ -532,6 +542,7 @@ find_package(OpenSSL CONFIG REQUIRED)
 find_package(CURL REQUIRED)
 find_package(rtmidi CONFIG REQUIRED)
 find_package(SDL3 CONFIG REQUIRED)
+find_package(miniz CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
 
 target_include_directories(ymir-sdl3
@@ -549,12 +560,14 @@ target_link_libraries(ymir-sdl3 PRIVATE
     fmt::fmt
     cxxopts::cxxopts
     imgui::imgui
+    librashader::headers
     tomlplusplus::tomlplusplus
     cereal::cereal
     lz4::lz4
     discord-rpc
     RtMidi::rtmidi
     CURL::libcurl_static
+    miniz::miniz
     stb::stb
     dr_libs::dr_libs
 )

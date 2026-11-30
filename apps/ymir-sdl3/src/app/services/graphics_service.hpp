@@ -5,6 +5,7 @@
 
 #include "gfx/gfx_context.hpp"
 #include "gfx/gfx_gui_types.hpp"
+#include "shader_pass.hpp"
 
 #include <ymir/util/result.hpp>
 
@@ -85,6 +86,12 @@ public:
     /// @return a reference to the graphics context
     gfx::IGraphicsContext &GetGraphicsContext() {
         return *m_gfxContext;
+    }
+
+    /// @brief Retrieves the post-processing shader pass.
+    /// @return the shader pass instance
+    ShaderPass &GetShaderPass() {
+        return *m_shaderPass;
     }
 
     /// @brief Retrieves a reference to the currently instantiated graphics context.
@@ -213,6 +220,9 @@ private:
     Texture2DInstance *GetTexture(gfx::GUITextureHandle handle);
     const Texture2DInstance *GetTexture(gfx::GUITextureHandle handle) const;
     util::VoidResult<> RecreateTextures();
+
+    // Declared last so that it is destroyed before the textures and the graphics context
+    std::unique_ptr<ShaderPass> m_shaderPass;
 };
 
 } // namespace app::services

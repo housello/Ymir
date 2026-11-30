@@ -28,9 +28,13 @@ namespace app::services {
 GraphicsService::GraphicsService(SharedContext &context, Settings &settings)
     : m_context(context)
     , m_settings(settings)
-    , m_gfxContext(std::make_unique<NullGraphicsContext>()) {}
+    , m_gfxContext(std::make_unique<NullGraphicsContext>()) {
+    m_shaderPass = std::make_unique<ShaderPass>(*this);
+}
 
-GraphicsService::~GraphicsService() {}
+GraphicsService::~GraphicsService() {
+    m_shaderPass.reset();
+}
 
 void GraphicsService::RegisterHardwareRendererCallbacks(ymir::vdp::VDP &vdp) {
 #if YMIR_PLATFORM_HAS_DIRECT3D
@@ -51,6 +55,7 @@ void GraphicsService::RegisterHardwareRendererCallbacks(ymir::vdp::VDP &vdp) {
 }
 
 util::VoidResult<> GraphicsService::InitGraphicsContext(const GraphicsContextSpec &spec, PresentMode presentMode) {
+    m_shaderPass->OnContextShutdown();
     m_gfxContext->Shutdown();
     auto result = CreateGraphicsContext(spec);
     util::VoidResult<> output;
@@ -67,6 +72,7 @@ util::VoidResult<> GraphicsService::InitGraphicsContext(const GraphicsContextSpe
     if (m_imguiInitialized) {
         m_gfxContext->ImGuiInit();
     }
+    m_shaderPass->OnContextCreated();
     return output;
 }
 
@@ -109,6 +115,7 @@ util::ObjectResult<IGraphicsContext> GraphicsService::CreateGraphicsContext(cons
 }
 
 void GraphicsService::DestroyGraphicsContext() {
+    m_shaderPass->OnContextShutdown();
     m_gfxContext = std::make_unique<NullGraphicsContext>();
 }
 

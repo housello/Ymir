@@ -89,6 +89,11 @@ if (NOT Ymir_LIBRARY_ONLY)
     message(STATUS "==> discord-rpc")
     find_package(nlohmann_json CONFIG REQUIRED)
     add_subdirectory(discord-rpc EXCLUDE_FROM_ALL)
+
+    # librashader C headers - https://github.com/SnowflakePowered/librashader
+    # - Headers only; the library is loaded at runtime
+    message(STATUS "==> librashader (headers)")
+    add_subdirectory(librashader EXCLUDE_FROM_ALL)
 endif ()
 
 # Place vendored library projects under a Vendored folder in Visual Studio solutions

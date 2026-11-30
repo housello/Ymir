@@ -861,6 +861,13 @@ void App::RunEmulator() {
         }
     }
 
+    // Load the post-processing shader preset (compiled lazily on the first frame)
+    {
+        services::ShaderPass &shaderPass = m_graphicsService.GetShaderPass();
+        shaderPass.SetPreset(settings.video.shaders.presetPath, settings.video.shaders.parameters);
+        shaderPass.SetEnabled(settings.video.shaders.enabled);
+    }
+
     {
         const gfx::Backend backend = m_graphicsService.GetGraphicsContextBackend();
         const char *backendName = gfx::GraphicsBackendName(backend);
@@ -976,6 +983,49 @@ void App::RunEmulator() {
             gfx::FRect srcRect{.x = 0.0f, .y = 0.0f, .w = (float)screen.width, .h = (float)screen.height};
             m_graphicsService.RenderToTexture(swFbTexture, dispTexture, srcRect, dstRect);
         }
+    };
+
+    // Renders the native framebuffer through the post-processing shader chain at the final display size (before
+    // rotation). Returns std::nullopt when shaders are disabled or failed, in which case renderDispTexture must be used.
+    std::string lastShaderFailure;
+    auto renderShaderPass = [&](int targetWidth, int targetHeight) -> std::optional<gfx::GUITextureHandle> {
+        services::ShaderPass &shaderPass = m_graphicsService.GetShaderPass();
+        // Report new shader failures on screen; the details are also shown in Settings > Video
+        using ShaderStatus = services::ShaderPass::Status;
+        if (const ShaderStatus status = shaderPass.GetStatus();
+            status == ShaderStatus::Failed || status == ShaderStatus::Unavailable || status == ShaderStatus::Unsupported) {
+            if (shaderPass.GetStatusMessage() != lastShaderFailure) {
+                lastShaderFailure = shaderPass.GetStatusMessage();
+                m_context.DisplayMessage(fmt::format("Shaders disabled: {}", lastShaderFailure));
+            }
+        } else {
+            lastShaderFailure.clear();
+        }
+        if (!shaderPass.WantsToRender() || targetWidth <= 0 || targetHeight <= 0) {
+            return std::nullopt;
+        }
+
+        const float framesPerSecond =
+            static_cast<float>(1.0 / std::chrono::duration<double>(screen.frameInterval).count());
+
+        if (settings.video.useHardwareAcceleration) {
+            gfx::IGraphicsContext &gfxCtx = m_graphicsService.GetGraphicsContext();
+            const std::optional<gfx::DisplayTextureSpec> hwFbTexture = gfxCtx.AcquireCurrentDisplayOutputTexture();
+            gfx::TextureID srcTextureID = gfx::kInvalidTextureID; // reuse the previous frame if none is available
+            if (hwFbTexture) {
+                screen.SetResolution(hwFbTexture->width, hwFbTexture->height);
+                srcTextureID = hwFbTexture->id;
+            }
+            auto output =
+                shaderPass.Render(srcTextureID, screen.width, screen.height, targetWidth, targetHeight, framesPerSecond);
+            if (hwFbTexture) {
+                gfxCtx.ReleaseCurrentDisplayOutputTexture();
+            }
+            return output;
+        }
+
+        return shaderPass.Render(m_graphicsService.GetTextureID(swFbTexture), screen.width, screen.height, targetWidth,
+                                 targetHeight, framesPerSecond);
     };
 
     // Logo texture
@@ -3346,8 +3396,11 @@ void App::RunEmulator() {
                 std::swap(scaledWidth, scaledHeight);
             }
 
-            // Render framebuffer to display texture
-            renderDispTexture(scaledWidth, scaledHeight);
+            // Render framebuffer to display texture, through the post-processing shader chain if enabled
+            const std::optional<gfx::GUITextureHandle> shaderOutput = renderShaderPass(scaledWidth, scaledHeight);
+            if (!shaderOutput) {
+                renderDispTexture(scaledWidth, scaledHeight);
+            }
 
             // Determine how much slack there is on each axis in order to center the image on the window
             const int slackX = ww - scaledWidth;
@@ -3371,7 +3424,14 @@ void App::RunEmulator() {
                                .y = floorf(slackY * 0.5f + menuBarHeight),
                                .w = (float)scaledWidth,
                                .h = (float)scaledHeight};
-            m_graphicsService.DrawTextureRotated(dispTexture, srcRect, dstRect, rotAngle);
+            if (shaderOutput) {
+                // The shader output already has the final on-screen size
+                const gfx::FRect shaderSrcRect{
+                    .x = 0.0f, .y = 0.0f, .w = (float)scaledWidth, .h = (float)scaledHeight};
+                m_graphicsService.DrawTextureRotated(*shaderOutput, shaderSrcRect, dstRect, rotAngle);
+            } else {
+                m_graphicsService.DrawTextureRotated(dispTexture, srcRect, dstRect, rotAngle);
+            }
 
             screen.scale = scale;
             screen.dCenterX = dstRect.x + dstRect.w * 0.5f;
