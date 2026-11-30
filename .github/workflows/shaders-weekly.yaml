@@ -1,0 +1,294 @@
+# Weekly "Ymir + slang shaders" build for this fork.
+#
+# Takes the latest upstream ymir-emu/Ymir main, replays the commits of the `shaders` branch on top of it, builds
+# Windows x86_64 and publishes a release with librashader.dll. Nothing is pushed: the `shaders` branch only moves
+# when it is updated by hand (e.g. after fixing a conflict). If the commits no longer apply cleanly, an issue is
+# opened instead of a release.
+name: Ymir + shaders weekly build
+
+on:
+  schedule:
+    - cron: '30 4 * * 1' # Mondays 04:30 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Build and release even if upstream has not changed since the last release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: shaders-weekly
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/ymir-emu/Ymir.git
+  FEATURE_BRANCH: shaders
+  LIBRASHADER_RELEASE: librashader-0.12.1-nod3d9
+  VULKAN_SDK_VERSION: "1.4.357.0"
+
+jobs:
+  prepare:
+    name: Replay shaders on upstream
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+      upstream-sha: ${{ steps.replay.outputs.upstream-sha }}
+      feature-sha: ${{ steps.replay.outputs.feature-sha }}
+      tag: ${{ steps.replay.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FEATURE_BRANCH }}
+          fetch-depth: 0
+
+      - name: Replay feature commits onto upstream main
+        id: replay
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM"
+          git fetch --no-tags upstream main
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          FEATURE_SHA=$(git rev-parse HEAD)
+          BASE=$(git merge-base HEAD upstream/main)
+          echo "upstream-sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "feature-sha=$FEATURE_SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=shaders-$(date -u +%Y-%m-%d)-${UPSTREAM_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          git format-patch --stdout "$BASE..HEAD" > shaders.patch
+          if ! git rebase --onto upstream/main "$BASE" HEAD; then
+            git diff --name-only --diff-filter=U > conflicts.txt || true
+            git rebase --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git format-patch --stdout upstream/main..HEAD > shaders-rebased.patch
+
+      - name: Report conflicts
+        if: steps.replay.outputs.conflict == 'true'
+        run: |
+          TITLE="Shaders branch no longer applies on upstream main"
+          BODY=$(printf 'The weekly build could not replay `%s` (%s) on upstream main (%s).\n\nConflicting files:\n```\n%s\n```\n\nFix locally: `git fetch upstream && git rebase upstream/main` on the `%s` branch, resolve, build, then `git push --force-with-lease fork %s`. The next run (or a manual run) will release it.\n\nRun: %s' \
+            "$FEATURE_BRANCH" "${{ steps.replay.outputs.feature-sha }}" "${{ steps.replay.outputs.upstream-sha }}" "$(cat conflicts.txt)" \
+            "$FEATURE_BRANCH" "$FEATURE_BRANCH" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+          fi
+          exit 1
+
+      - name: Check whether a release is needed
+        id: check
+        run: |
+          # Skip when the latest shaders release was already built from the same upstream and feature commits
+          LAST=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --json tagName --jq '[.[] | select(.tagName | startswith("shaders-"))][0].tagName')
+          SKIP=false
+          if [ -n "$LAST" ] && [ "${{ inputs.force }}" != "true" ]; then
+            NOTES=$(gh release view "$LAST" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+            if grep -q "${{ steps.replay.outputs.upstream-sha }}" <<<"$NOTES" && grep -q "${{ steps.replay.outputs.feature-sha }}" <<<"$NOTES"; then
+              SKIP=true
+            fi
+          fi
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+          echo "Latest shaders release: ${LAST:-none}, skip: $SKIP"
+
+      - name: Keep the replayed source
+        if: steps.check.outputs.skip != 'true'
+        run: git archive --format=tar HEAD > source.tar
+
+      - uses: actions/upload-artifact@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          name: source
+          path: |
+            source.tar
+            shaders.patch
+            shaders-rebased.patch
+          retention-days: 7
+
+  build-windows:
+    name: Build Windows x86_64
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: windows-2025
+    steps:
+      - name: Set up MASM
+        uses: glslang/setup-masm@v1.4
+
+      # The MSVC STL on the image requires a newer Clang than the preinstalled one (same as upstream CI)
+      - name: Install newer LLVM/Clang
+        run: choco install llvm --version=23.1.3 -y
+
+      - name: Set up Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1.7.0
+        with:
+          vulkan_version: ${{ env.VULKAN_SDK_VERSION }}
+          cache: true
+
+      # Upstream main + the shaders commits, with submodules at the commits upstream pins
+      - uses: actions/checkout@v4
+        with:
+          repository: ymir-emu/Ymir
+          ref: ${{ needs.prepare.outputs.upstream-sha }}
+          submodules: recursive
+          path: src
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+
+      - name: Apply shaders commits
+        shell: bash
+        working-directory: src
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git am --3way ../shaders-rebased.patch
+          git log --oneline -3
+
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: ${{ github.workspace }}/src/vcpkg/bootstrap-vcpkg.bat
+
+      - name: Cache vcpkg
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: windows-x86_64-SSE2-vcpkg-${{ hashFiles('src/vcpkg.json', 'src/vcpkg-configuration.json', 'src/vcpkg-triplets/**') }}
+
+      - name: Configure CMake
+        env:
+          VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg_cache,readwrite'
+          CXX: clang
+          CC: clang
+        run: >
+          cmake -B ${{ github.workspace }}/build
+          -DCMAKE_CXX_COMPILER=clang
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/src/vcpkg/scripts/buildsystems/vcpkg.cmake
+          -DVCPKG_TARGET_TRIPLET=x64-win-llvm-static-md
+          -DBUILD_SHARED_LIBS=OFF
+          -DYmir_AVX2=OFF
+          -DYmir_ENABLE_IPO=ON
+          -DYmir_ENABLE_DEVLOG=OFF
+          -DYmir_ENABLE_IMGUI_DEMO=OFF
+          -DYmir_ENABLE_UPDATE_CHECKS=OFF
+          -DYmir_ENABLE_SANDBOX=OFF
+          -DYmir_ENABLE_YMDASM=OFF
+          -DYmir_ENABLE_TESTS=OFF
+          -DYmir_EXTRA_INLINING=ON
+          -DYmir_VERSION_BUILD=shaders
+          -DYmir_DEV_BUILD=OFF
+          -DYmir_LIBRARY_ONLY=OFF
+          -S ${{ github.workspace }}/src
+          -G Ninja
+
+      - name: Build
+        env:
+          CXX: clang
+          CC: clang
+        run: cmake --build ${{ github.workspace }}/build --config Release --parallel --target ymir-sdl3
+
+      - name: Package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $pkg = Join-Path (Get-Location) "pkg"
+          New-Item -ItemType Directory -Force -Path "$pkg\licenses" | Out-Null
+          Copy-Item "build\apps\ymir-sdl3\ymir-sdl3.exe" $pkg
+          Copy-Item "src\LICENSE" "$pkg\licenses\Ymir-LICENSE"
+          Copy-Item "src\apps\ymir-sdl3\res\licenses\*" "$pkg\licenses\" -Recurse
+          Get-ChildItem -Recurse -Path "build\vcpkg_installed" -Filter copyright | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path "$pkg\licenses" ((Split-Path $_.DirectoryName -Leaf) + "-LICENSE.txt")) -Force
+          }
+
+          gh release download "$env:LIBRASHADER_RELEASE" --repo "$env:GITHUB_REPOSITORY" --dir $pkg --pattern "librashader.dll"
+          gh release download "$env:LIBRASHADER_RELEASE" --repo "$env:GITHUB_REPOSITORY" --dir "$pkg\licenses" --pattern "librashader-LICENSE.md"
+
+          Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip" -OutFile dxc.zip
+          Expand-Archive -Path dxc.zip -DestinationPath .\dxc
+          Copy-Item "dxc\bin\x64\dxcompiler.dll", "dxc\bin\x64\dxil.dll" $pkg
+
+          @"
+          Ymir with RetroArch slang shaders (unofficial build, not supported by the Ymir developers)
+          Upstream ymir-emu/Ymir main: ${{ needs.prepare.outputs.upstream-sha }}
+          Shaders branch (housello/Ymir): ${{ needs.prepare.outputs.feature-sha }}
+
+          Shaders: Settings > Video > Shaders. "Download shaders" fetches the libretro slang shader collection
+          into <profile>/shaders/slang; pick a .slangp preset with "...".
+          librashader.dll is librashader 0.12.1 built without Direct3D 9 (MPL-2.0).
+          No BIOS included.
+          "@ -replace '(?m)^          ', '' | Set-Content "$pkg\README.txt" -Encoding utf8
+
+          Compress-Archive -Path "$pkg\*" -DestinationPath "Ymir-shaders-win64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ymir-shaders-win64
+          path: Ymir-shaders-win64.zip
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: [prepare, build-windows]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create release
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          UP="${{ needs.prepare.outputs.upstream-sha }}"
+          FEAT="${{ needs.prepare.outputs.feature-sha }}"
+          cat > notes.md <<EOF
+          Automatic weekly build: upstream [ymir-emu/Ymir@${UP:0:7}](https://github.com/ymir-emu/Ymir/commit/$UP) + \`shaders\` branch ($FEAT).
+
+          Unofficial build, not supported by the Ymir developers. Shaders: Settings > Video > Shaders; use "Download shaders" to get the libretro slang shader collection.
+
+          The release tag points at this fork's main branch; the exact source is upstream $UP with \`shaders-rebased.patch\` applied (\`git am\`).
+          EOF
+          sed -i 's/^          //' notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target main --title "Ymir + slang shaders ($(date -u +%Y-%m-%d))" \
+            --notes-file notes.md \
+            artifacts/ymir-shaders-win64/Ymir-shaders-win64.zip \
+            artifacts/source/shaders-rebased.patch
+
+      - name: Close a resolved conflict issue
+        run: |
+          for TITLE in "Shaders branch no longer applies on upstream main" "Shaders weekly build failed"; do
+            for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq '.[].number'); do
+              gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Resolved: released ${{ needs.prepare.outputs.tag }}."
+            done
+          done
+
+  report-build-failure:
+    name: Report build failure
+    needs: [prepare, build-windows]
+    if: failure() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Open or update issue
+        run: |
+          TITLE="Shaders weekly build failed"
+          BODY="The \`shaders\` branch (${{ needs.prepare.outputs.feature-sha }}) applied on upstream main (${{ needs.prepare.outputs.upstream-sha }}) but the Windows build failed, so no release was published. Upstream probably changed an API the shader code uses. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+          fi
