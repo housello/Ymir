@@ -1569,6 +1569,19 @@ struct Direct3D12GraphicsContext::Impl {
         return {};
     }
 
+    // Restores the frame command list state after external code (e.g. a shader chain) recorded commands into it
+    void RestoreFrameState() {
+        ID3D12DescriptorHeap *heaps[] = {resourceHeap.GetPointer(), samplerHeap.GetPointer()};
+        cmdListFrame->SetDescriptorHeaps(std::size(heaps), heaps);
+        cmdListFrame->SetPipelineState(pipelineStateFrame.GetPointer());
+        cmdListFrame->SetGraphicsRootSignature(rootSignatureFrame.GetPointer());
+        cmdListFrame->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+        cmdListFrame->RSSetViewports(1, &viewport);
+        cmdListFrame->RSSetScissorRects(1, &scissorRect);
+        drawTextureConstants.renderTargetSize.x = viewport.Width;
+        drawTextureConstants.renderTargetSize.y = viewport.Height;
+    }
+
     ID3D12GraphicsCommandList7 *GetCommandListForEnhancedBarriers(D3D12GraphicsCommandList &cmdList) const {
         if (!features.enhancedBarriers) {
             return nullptr;
@@ -2057,6 +2070,32 @@ ID3D12Device *Direct3D12GraphicsContext::GetDevice() const {
 ID3D12Resource *Direct3D12GraphicsContext::GetNextDisplayOutputTexture(ID3D12Fence *fence, uint64 fenceValue,
                                                                        uint32 width, uint32 height) {
     return m_impl->GetNextDisplayOutputTexture(fence, fenceValue, width, height);
+}
+
+// -----------------------------------------------------------------------------
+// Native access for post-processing shader chains
+
+ID3D12GraphicsCommandList *Direct3D12GraphicsContext::GetFrameCommandList() const {
+    return m_impl->cmdListFrame.GetPointer();
+}
+
+ID3D12Resource *Direct3D12GraphicsContext::GetTextureResource(TextureID id) const {
+    Impl::TextureInstance *texture = m_impl->GetTexture(id);
+    return texture != nullptr ? texture->resource.GetPointer() : nullptr;
+}
+
+bool Direct3D12GraphicsContext::UsesEnhancedBarriers() const {
+    return m_impl->features.enhancedBarriers;
+}
+
+void Direct3D12GraphicsContext::RestoreFrameState() {
+    m_impl->RestoreFrameState();
+}
+
+void Direct3D12GraphicsContext::WaitForGPUIdle() {
+    if (m_impl->IsInitialized()) {
+        m_impl->WaitForGPU();
+    }
 }
 
 } // namespace app::gfx

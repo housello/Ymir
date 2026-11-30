@@ -1937,6 +1937,78 @@ struct VulkanGraphicsContext::Impl {
         return {};
     }
 
+    // Records commands into fresh transient command buffers and submits them to the render queue right away, in the
+    // same way RenderToTexture does. The frame's main command buffer waits for this submission.
+    util::VoidResult<> SubmitNativeCommands(uint32 count,
+                                            const std::function<util::VoidResult<>(std::span<VkCommandBuffer>)> &fn) {
+        FrameContext &currFrame = GetCurrentFrameContext();
+
+        const vk::CommandBufferAllocateInfo commandBufferInfo{
+            .commandPool = currFrame.commandPool.get(),
+            .level = vk::CommandBufferLevel::ePrimary,
+            .commandBufferCount = count,
+        };
+        auto allocateResult = device->allocateCommandBuffersUnique(commandBufferInfo);
+        if (allocateResult.result != vk::Result::eSuccess) {
+            return util::ErrorMessage{
+                fmt::format("Error allocating command buffers: {}", vk::to_string(allocateResult.result))};
+        }
+
+        std::vector<VkCommandBuffer> commandBuffers;
+        const vk::CommandBufferBeginInfo beginInfo{
+            .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+        };
+        for (vk::UniqueCommandBuffer &commandBuffer : allocateResult.value) {
+            if (const auto beginResult = commandBuffer->begin(beginInfo); beginResult != vk::Result::eSuccess) {
+                return util::ErrorMessage{
+                    fmt::format("Error beginning command buffer: {}", vk::to_string(beginResult))};
+            }
+            commandBuffers.push_back(commandBuffer.get());
+            currFrame.transcientCommandBuffers.emplace_back(std::move(commandBuffer));
+        }
+
+        auto fnResult = fn(commandBuffers);
+
+        for (VkCommandBuffer commandBuffer : commandBuffers) {
+            if (const auto endResult = vk::CommandBuffer{commandBuffer}.end(); endResult != vk::Result::eSuccess) {
+                return util::ErrorMessage{fmt::format("Could not end command buffer: {}", vk::to_string(endResult))};
+            }
+        }
+
+        // Submit even if the callback failed, since it may have recorded layout transitions
+        const vk::StructureChain<vk::SubmitInfo, vk::TimelineSemaphoreSubmitInfo> submitInfoChain{
+            vk::SubmitInfo{
+                .commandBufferCount = static_cast<uint32>(commandBuffers.size()),
+                .pCommandBuffers = reinterpret_cast<const vk::CommandBuffer *>(commandBuffers.data()),
+                .signalSemaphoreCount = 1,
+                .pSignalSemaphores = &mainSemaphore.get(),
+            },
+            vk::TimelineSemaphoreSubmitInfo{
+                .signalSemaphoreValueCount = 1,
+                .pSignalSemaphoreValues = &mainSemaphoreTick,
+            },
+        };
+        if (auto submitResult = renderQueue.submit(submitInfoChain.get(), {}); submitResult != vk::Result::eSuccess) {
+            return util::ErrorMessage{
+                fmt::format("Error submitting command buffer to render queue: {}", vk::to_string(submitResult))};
+        }
+        currFrame.waitTick = mainSemaphoreTick++;
+
+        return fnResult;
+    }
+
+    // Waits until every submission (frames and transient command buffers) has completed
+    util::VoidResult<> WaitForAllSubmissions() {
+        if (mainSemaphoreTick <= 1) {
+            return {};
+        }
+        if (auto waitResult = WaitUntilSemaphoreValue(device.get(), mainSemaphore.get(), mainSemaphoreTick - 1);
+            waitResult.HasError()) {
+            return waitResult.Error();
+        }
+        return {};
+    }
+
     FrameContext &GetCurrentFrameContext() {
         return frames[frameIndex];
     }
@@ -2121,6 +2193,41 @@ util::VoidResult<> VulkanGraphicsContext::SetPresentMode(PresentMode mode) {
 
 util::ValueResult<PresentResult> VulkanGraphicsContext::Present() {
     return m_impl->Present();
+}
+
+// -----------------------------------------------------------------------------
+// Native access for post-processing shader chains
+
+VulkanGraphicsContext::NativeHandles VulkanGraphicsContext::GetNativeHandles() const {
+    return {
+        .instance = m_impl->instance.get(),
+        .physicalDevice = m_impl->physicalDevice,
+        .device = m_impl->device.get(),
+        .queue = m_impl->renderQueue,
+        .getInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
+    };
+}
+
+VkImage VulkanGraphicsContext::GetTextureImage(TextureID id) const {
+    Impl::TextureInstance *texture = m_impl->GetTexture(id);
+    return texture != nullptr ? static_cast<VkImage>(texture->image.get()) : VK_NULL_HANDLE;
+}
+
+VkFormat VulkanGraphicsContext::GetTextureFormat(TextureID id) const {
+    Impl::TextureInstance *texture = m_impl->GetTexture(id);
+    return texture != nullptr ? static_cast<VkFormat>(ToVulkanFormat(texture->spec.format)) : VK_FORMAT_UNDEFINED;
+}
+
+util::VoidResult<>
+VulkanGraphicsContext::SubmitNativeCommands(uint32 count,
+                                            const std::function<util::VoidResult<>(std::span<VkCommandBuffer>)> &fn) {
+    return m_impl->SubmitNativeCommands(count, fn);
+}
+
+void VulkanGraphicsContext::WaitForGPUIdle() {
+    if (m_impl->IsInitialized()) {
+        m_impl->WaitForAllSubmissions();
+    }
 }
 
 } // namespace app::gfx
