@@ -2,6 +2,11 @@
 
 #include "gfx_context.hpp"
 
+#include <ymir/gpu/vulkan/vulkan_api.hpp>
+
+#include <functional>
+#include <span>
+
 namespace app::gfx {
 
 struct VulkanGraphicsContextSpec;
@@ -52,6 +57,43 @@ public:
 
     util::VoidResult<> SetPresentMode(PresentMode mode) override;
     util::ValueResult<PresentResult> Present() override;
+
+    // -------------------------------------------------------------------------
+    // Native access for post-processing shader chains
+
+    /// @brief Raw Vulkan handles owned by this graphics context.
+    struct NativeHandles {
+        VkInstance instance;
+        VkPhysicalDevice physicalDevice;
+        VkDevice device;
+        VkQueue queue; ///< The render queue
+        PFN_vkGetInstanceProcAddr getInstanceProcAddr;
+    };
+
+    /// @brief Retrieves the raw Vulkan handles of this context.
+    NativeHandles GetNativeHandles() const;
+
+    /// @brief Retrieves the image backing the given texture.
+    /// Textures rest in `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` between operations.
+    /// @param[in] id the texture ID
+    /// @return the texture's image, or `VK_NULL_HANDLE` if the ID is invalid
+    VkImage GetTextureImage(TextureID id) const;
+
+    /// @brief Retrieves the Vulkan format of the given texture.
+    /// @param[in] id the texture ID
+    /// @return the texture's format, or `VK_FORMAT_UNDEFINED` if the ID is invalid
+    VkFormat GetTextureFormat(TextureID id) const;
+
+    /// @brief Allocates `count` transient command buffers ready for recording, invokes `fn` to record commands into
+    /// them, then submits them in order to the render queue ahead of the current frame's main command buffer.
+    /// @param[in] count the number of command buffers to allocate
+    /// @param[in] fn the function that records the commands
+    /// @return the result of `fn`, or an error message if the command buffers could not be allocated or submitted
+    util::VoidResult<> SubmitNativeCommands(uint32 count,
+                                            const std::function<util::VoidResult<>(std::span<VkCommandBuffer>)> &fn);
+
+    /// @brief Blocks until the GPU finishes executing all submitted command buffers.
+    void WaitForGPUIdle();
 
 private:
     std::unique_ptr<Impl> m_impl;

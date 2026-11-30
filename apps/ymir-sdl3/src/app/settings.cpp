@@ -1139,6 +1139,9 @@ void Settings::ResetToDefaults() {
     video.swRenderer.threadedDeinterlacer = true;
     video.enhancements.deinterlace = false;
     video.enhancements.transparentMeshes = false;
+    video.shaders.enabled = false;
+    video.shaders.presetPath.clear();
+    video.shaders.parameters.clear();
 
     audio.volume = 0.8;
     audio.mute = false;
@@ -1665,6 +1668,20 @@ SettingsLoadResult Settings::Load(const std::filesystem::path &path) {
             Parse(tblVideo, "Deinterlace", video.enhancements.deinterlace);
             Parse(tblVideo, "TransparentMeshes", video.enhancements.transparentMeshes);
         }
+
+        if (auto tblShaders = tblVideo["Shaders"]) {
+            Parse(tblShaders, "Enabled", video.shaders.enabled);
+            Parse(tblShaders, "PresetPath", video.shaders.presetPath);
+            video.shaders.presetPath = Absolute(ProfilePath::Root, video.shaders.presetPath);
+            video.shaders.parameters.clear();
+            if (const toml::table *tblParams = tblShaders["Parameters"].as_table()) {
+                for (const auto &[name, value] : *tblParams) {
+                    if (auto floatValue = value.value<double>()) {
+                        video.shaders.parameters[std::string{name.str()}] = static_cast<float>(*floatValue);
+                    }
+                }
+            }
+        }
     }
 
     if (auto tblAudio = data["Audio"]) {
@@ -2074,6 +2091,17 @@ SettingsSaveResult Settings::Save() {
             {"Enhancements", toml::table{{
                 {"Deinterlace", video.enhancements.deinterlace.Get()},
                 {"TransparentMeshes", video.enhancements.transparentMeshes.Get()},
+            }}},
+            {"Shaders", toml::table{{
+                {"Enabled", video.shaders.enabled},
+                {"PresetPath", video.shaders.presetPath.empty() ? std::filesystem::path{}.native() : Proximate(ProfilePath::Root, video.shaders.presetPath).native()},
+                {"Parameters", [&] {
+                    toml::table params{};
+                    for (const auto &[name, value] : video.shaders.parameters) {
+                        params.insert(name, static_cast<double>(value));
+                    }
+                    return params;
+                }()},
             }}},
         }}},
 

@@ -61,6 +61,22 @@ public:
     util::VoidResult<> SetPresentMode(PresentMode mode) override;
     util::ValueResult<PresentResult> Present() override;
 
+    // -------------------------------------------------------------------------
+    // Native access for post-processing shader chains
+
+    /// @brief Retrieves the SDL renderer managed by this context.
+    SDL_Renderer *GetRenderer() const {
+        return m_renderer;
+    }
+
+    /// @brief Retrieves the SDL texture backing the given texture ID.
+    /// @param[in] id the texture ID
+    /// @return the SDL texture, or `nullptr` if the ID is invalid
+    SDL_Texture *GetSDLTexture(TextureID id) const {
+        const TextureInstance *instance = GetTexture(id);
+        return instance != nullptr ? instance->texture : nullptr;
+    }
+
 private:
     SDL_Window *m_window;
     SDL_Renderer *m_renderer = nullptr;

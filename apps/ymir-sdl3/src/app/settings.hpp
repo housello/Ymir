@@ -30,6 +30,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <map>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -503,6 +504,12 @@ struct Settings {
             util::Observable<bool> deinterlace;
             util::Observable<bool> transparentMeshes;
         } enhancements;
+
+        struct Shaders {
+            bool enabled;
+            std::filesystem::path presetPath;          // RetroArch .slangp preset
+            std::map<std::string, float> parameters;   // parameter values that differ from the preset defaults
+        } shaders;
     } video;
 
     struct Audio {

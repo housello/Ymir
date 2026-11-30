@@ -6,6 +6,7 @@
 // Forward declarations
 
 struct ID3D12Device;
+struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;
 struct ID3D12Fence;
 
@@ -74,6 +75,31 @@ public:
     /// @param[in] height the display height
     /// @return a pointer to the next free display output frame, or `nullptr` if no frame is available
     ID3D12Resource *GetNextDisplayOutputTexture(ID3D12Fence *fence, uint64 fenceValue, uint32 width, uint32 height);
+
+    // -------------------------------------------------------------------------
+    // Native access for post-processing shader chains
+
+    /// @brief Retrieves the frame command list currently being recorded.
+    /// @return a pointer to the open frame command list
+    ID3D12GraphicsCommandList *GetFrameCommandList() const;
+
+    /// @brief Retrieves the resource backing the given texture.
+    /// @param[in] id the texture ID
+    /// @return the texture's resource, or `nullptr` if the ID is invalid
+    ID3D12Resource *GetTextureResource(TextureID id) const;
+
+    /// @brief Determines if textures are transitioned with enhanced barriers.
+    /// Textures rest in `D3D12_BARRIER_LAYOUT_COMMON` with enhanced barriers, or in
+    /// `D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE` with legacy barriers.
+    /// @return `true` if enhanced barriers are in use
+    bool UsesEnhancedBarriers() const;
+
+    /// @brief Restores the frame command list state (descriptor heaps, root signature, pipeline state, render target,
+    /// viewport and scissor rect) after external code recorded commands into it.
+    void RestoreFrameState();
+
+    /// @brief Blocks until the GPU finishes executing all submitted command lists.
+    void WaitForGPUIdle();
 
 private:
     std::unique_ptr<Impl> m_impl;
