@@ -279,6 +279,10 @@ jobs:
       - name: Create release
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
+          # A forced rebuild on the same day and upstream commit gets a distinct tag
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            TAG="$TAG-r$GITHUB_RUN_NUMBER"
+          fi
           UP="${{ needs.prepare.outputs.upstream-sha }}"
           SRC="${{ steps.push.outputs.sha }}"
           ART="${{ runner.temp }}/artifacts"
