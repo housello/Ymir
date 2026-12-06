@@ -1,9 +1,13 @@
 # Weekly "Ymir + slang shaders" build for this fork.
 #
 # Takes the latest upstream ymir-emu/Ymir main, replays the commits of the `shaders` branch on top of it, builds
-# Windows x86_64 and publishes a release with librashader.dll. Nothing is pushed: the `shaders` branch only moves
-# when it is updated by hand (e.g. after fixing a conflict). If the commits no longer apply cleanly, an issue is
-# opened instead of a release.
+# Windows x86_64 and publishes a release with librashader.dll. After a successful build the replayed commits are
+# force-pushed to `shaders`, so the branch always matches the latest release. Independently, this fork's `main` is
+# kept in sync with upstream main (merged, keeping this workflow file). If the commits no longer apply cleanly or the
+# build fails, an issue is opened and `shaders` is left untouched.
+#
+# Pushing needs the SYNC_TOKEN secret (fine-grained token for this repository with Contents and Workflows write),
+# because the default token cannot push commits that change files under .github/workflows.
 name: Ymir + shaders weekly build
 
 on:
@@ -19,6 +23,7 @@ on:
 permissions:
   contents: write
   issues: write
+  actions: write
 
 concurrency:
   group: shaders-weekly
@@ -221,7 +226,7 @@ jobs:
           @"
           Ymir with RetroArch slang shaders (unofficial build, not supported by the Ymir developers)
           Upstream ymir-emu/Ymir main: ${{ needs.prepare.outputs.upstream-sha }}
-          Shaders branch (housello/Ymir): ${{ needs.prepare.outputs.feature-sha }}
+          Shaders: branch "shaders" of housello/Ymir (exact commit on the release page)
 
           Shaders: Settings > Video > Shaders. "Download shaders" fetches the libretro slang shader collection
           into <profile>/shaders/slang; pick a .slangp preset with "...".
@@ -244,27 +249,50 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FEATURE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: ${{ runner.temp }}/artifacts
+
+      # Rebuild the exact commits that were built and move the shaders branch to them
+      - name: Push replayed shaders branch
+        id: push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          UP="${{ needs.prepare.outputs.upstream-sha }}"
+          FEAT="${{ needs.prepare.outputs.feature-sha }}"
+          git fetch --no-tags "$UPSTREAM" "$UP"
+          git checkout --detach "$UP"
+          git am --3way "${{ runner.temp }}/artifacts/source/shaders-rebased.patch"
+          NEW=$(git rev-parse HEAD)
+          if [ "$FEAT" != "$NEW" ]; then
+            git push --force-with-lease="refs/heads/$FEATURE_BRANCH:$FEAT" origin "HEAD:refs/heads/$FEATURE_BRANCH"
+          fi
+          echo "sha=$NEW" >> "$GITHUB_OUTPUT"
 
       - name: Create release
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           UP="${{ needs.prepare.outputs.upstream-sha }}"
-          FEAT="${{ needs.prepare.outputs.feature-sha }}"
+          SRC="${{ steps.push.outputs.sha }}"
+          ART="${{ runner.temp }}/artifacts"
           cat > notes.md <<EOF
-          Automatic weekly build: upstream [ymir-emu/Ymir@${UP:0:7}](https://github.com/ymir-emu/Ymir/commit/$UP) + \`shaders\` branch ($FEAT).
+          Automatic weekly build: upstream [ymir-emu/Ymir@${UP:0:7}](https://github.com/ymir-emu/Ymir/commit/$UP) + \`shaders\` branch ($SRC).
 
           Unofficial build, not supported by the Ymir developers. Shaders: Settings > Video > Shaders; use "Download shaders" to get the libretro slang shader collection.
 
-          The release tag points at this fork's main branch; the exact source is upstream $UP with \`shaders-rebased.patch\` applied (\`git am\`).
+          Source: the release tag points at commit $SRC of the \`shaders\` branch (upstream $UP with the shader commits on top).
           EOF
-          sed -i 's/^          //' notes.md
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target main --title "Ymir + slang shaders ($(date -u +%Y-%m-%d))" \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SRC" --title "Ymir + slang shaders ($(date -u +%Y-%m-%d))" \
             --notes-file notes.md \
-            artifacts/ymir-shaders-win64/Ymir-shaders-win64.zip \
-            artifacts/source/shaders-rebased.patch
+            "$ART/ymir-shaders-win64/Ymir-shaders-win64.zip" \
+            "$ART/source/shaders-rebased.patch"
 
       - name: Close a resolved conflict issue
         run: |
@@ -292,3 +320,45 @@ jobs:
           else
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
           fi
+
+  sync-main:
+    name: Sync main with upstream
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Merge upstream main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags "$UPSTREAM" main
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "main already contains upstream $(git rev-parse --short FETCH_HEAD)"
+            exit 0
+          fi
+          if ! git merge --no-edit -m "Merge upstream ymir-emu/Ymir main $(git rev-parse --short FETCH_HEAD)" FETCH_HEAD; then
+            git merge --abort
+            TITLE="main could not be synced with upstream"
+            BODY="Merging upstream main ($(git rev-parse FETCH_HEAD)) into this fork's main conflicted, probably in .github/workflows. Sync it by hand. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            if [ -z "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number')" ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+            fi
+            exit 1
+          fi
+          git push origin HEAD:main
+
+      # Upstream's own workflows (CI, nightly/stable releases, ...) must not run on this fork, including new ones
+      - name: Keep upstream workflows disabled
+        run: |
+          gh workflow list --repo "$GITHUB_REPOSITORY" --all --json name,path,state \
+            --jq '.[] | select(.path != ".github/workflows/shaders-weekly.yaml" and .state == "active") | .path' |
+          while read -r path; do
+            echo "Disabling $path"
+            gh workflow disable "$(basename "$path")" --repo "$GITHUB_REPOSITORY"
+          done
