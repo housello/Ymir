@@ -1,0 +1,310 @@
+# Manual "Ymir + slang shaders" build based on an official Ymir release.
+#
+# Run it from the Actions tab ("Run workflow"). It takes the latest official ymir-emu/Ymir release (or the tag you
+# enter), applies the shader commits on top of it, builds Windows x86_64 and publishes a release named after the
+# official one (for example v0.4.1-shaders) with librashader.dll included.
+#
+# Where the shader commits come from, in order:
+#   1. the `shaders` branch (follows upstream main; has the full feature, including Vulkan where upstream has it)
+#   2. the `shaders-release` branch (the commits used for the previous release build; may be backported)
+# After a successful build, `shaders-release` is set to the exact commits that were built.
+#
+# If neither applies cleanly, or the build fails, an issue is opened and nothing is released.
+# Pushing `shaders-release` needs the SYNC_TOKEN secret (fine-grained token for this repository with Contents and
+# Workflows write), because the default token cannot push commits that change files under .github/workflows.
+name: Ymir + shaders release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: 'Official Ymir release tag to build on (empty = latest release)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: shaders-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/ymir-emu/Ymir.git
+  LIBRASHADER_RELEASE: librashader-0.12.1-nod3d9
+  VULKAN_SDK_VERSION: "1.4.357.0"
+
+jobs:
+  prepare:
+    name: Apply shaders to the release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      tag-sha: ${{ steps.apply.outputs.tag-sha }}
+      source: ${{ steps.apply.outputs.source }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve release tag
+        id: tag
+        run: |
+          TAG="${{ inputs.release-tag }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api repos/ymir-emu/Ymir/releases/latest --jq .tag_name)
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building on upstream release $TAG"
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply shader commits
+        id: apply
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TAG="${{ steps.tag.outputs.tag }}"
+          git fetch --no-tags "$UPSTREAM" "refs/tags/$TAG:refs/tags/$TAG"
+          TAG_SHA=$(git rev-parse "$TAG^{commit}")
+          echo "tag-sha=$TAG_SHA" >> "$GITHUB_OUTPUT"
+          git fetch --no-tags "$UPSTREAM" main
+          UPSTREAM_MAIN=$(git rev-parse FETCH_HEAD)
+          : > report.txt
+          for BRANCH in shaders shaders-release; do
+            if ! git rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" > /dev/null; then
+              echo "$BRANCH: branch not found" >> report.txt
+              continue
+            fi
+            # The shader commits are the ones on the branch that upstream main does not have (release tags are on main)
+            BASE=$(git merge-base "origin/$BRANCH" "$UPSTREAM_MAIN")
+            git checkout -q --detach "origin/$BRANCH"
+            if git rebase -q --onto "$TAG_SHA" "$BASE" HEAD; then
+              git format-patch --stdout "$TAG_SHA..HEAD" > shaders.patch
+              echo "source=$BRANCH" >> "$GITHUB_OUTPUT"
+              echo "Applied $(git rev-list --count "$TAG_SHA..HEAD") commit(s) from $BRANCH on $TAG"
+              exit 0
+            fi
+            echo "$BRANCH: conflicts in" >> report.txt
+            git diff --name-only --diff-filter=U | sed 's/^/  /' >> report.txt
+            git rebase --abort
+          done
+          echo "conflict=true" >> "$GITHUB_OUTPUT"
+          cat report.txt
+
+      - name: Report conflicts
+        if: steps.apply.outputs.conflict == 'true'
+        run: |
+          TITLE="Shaders do not apply on Ymir ${{ steps.tag.outputs.tag }}"
+          BODY=$(printf 'Neither `shaders` nor `shaders-release` applies cleanly on upstream release %s.\n\n```\n%s\n```\n\nBackport by hand: branch from the tag, cherry-pick the shader commit, resolve, build, then push it as `shaders-release` and run the workflow again.\n\nRun: %s' \
+            "${{ steps.tag.outputs.tag }}" "$(cat report.txt)" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          if [ -z "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number')" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+          fi
+          exit 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patch
+          path: shaders.patch
+          retention-days: 7
+
+  build-windows:
+    name: Build Windows x86_64
+    needs: prepare
+    runs-on: windows-2025
+    steps:
+      - name: Set up MASM
+        uses: glslang/setup-masm@v1.4
+
+      # The MSVC STL on the image requires a newer Clang than the preinstalled one (same as upstream CI)
+      - name: Install newer LLVM/Clang
+        run: choco install llvm --version=23.1.3 -y
+
+      - name: Set up Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1.7.0
+        with:
+          vulkan_version: ${{ env.VULKAN_SDK_VERSION }}
+          cache: true
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ymir-emu/Ymir
+          ref: ${{ needs.prepare.outputs.tag-sha }}
+          submodules: recursive
+          path: src
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: patch
+
+      - name: Apply shader commits
+        shell: bash
+        working-directory: src
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git am --3way ../shaders.patch
+          git log --oneline -3
+
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        run: ${{ github.workspace }}/src/vcpkg/bootstrap-vcpkg.bat
+
+      - name: Cache vcpkg
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: windows-x86_64-SSE2-vcpkg-${{ hashFiles('src/vcpkg.json', 'src/vcpkg-configuration.json', 'src/vcpkg-triplets/**') }}
+
+      - name: Configure CMake
+        env:
+          VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg_cache,readwrite'
+          CXX: clang
+          CC: clang
+        run: >
+          cmake -B ${{ github.workspace }}/build
+          -DCMAKE_CXX_COMPILER=clang
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/src/vcpkg/scripts/buildsystems/vcpkg.cmake
+          -DVCPKG_TARGET_TRIPLET=x64-win-llvm-static-md
+          -DBUILD_SHARED_LIBS=OFF
+          -DYmir_AVX2=OFF
+          -DYmir_ENABLE_IPO=ON
+          -DYmir_ENABLE_DEVLOG=OFF
+          -DYmir_ENABLE_IMGUI_DEMO=OFF
+          -DYmir_ENABLE_UPDATE_CHECKS=OFF
+          -DYmir_ENABLE_SANDBOX=OFF
+          -DYmir_ENABLE_YMDASM=OFF
+          -DYmir_ENABLE_TESTS=OFF
+          -DYmir_EXTRA_INLINING=ON
+          -DYmir_VERSION_BUILD=shaders
+          -DYmir_DEV_BUILD=OFF
+          -DYmir_LIBRARY_ONLY=OFF
+          -S ${{ github.workspace }}/src
+          -G Ninja
+
+      - name: Build
+        env:
+          CXX: clang
+          CC: clang
+        run: cmake --build ${{ github.workspace }}/build --config Release --parallel --target ymir-sdl3
+
+      - name: Package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $pkg = Join-Path (Get-Location) "pkg"
+          New-Item -ItemType Directory -Force -Path "$pkg\licenses" | Out-Null
+          Copy-Item "build\apps\ymir-sdl3\ymir-sdl3.exe" $pkg
+          Copy-Item "src\LICENSE" "$pkg\licenses\Ymir-LICENSE"
+          Copy-Item "src\apps\ymir-sdl3\res\licenses\*" "$pkg\licenses\" -Recurse
+          Get-ChildItem -Recurse -Path "build\vcpkg_installed" -Filter copyright | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path "$pkg\licenses" ((Split-Path $_.DirectoryName -Leaf) + "-LICENSE.txt")) -Force
+          }
+
+          gh release download "$env:LIBRASHADER_RELEASE" --repo "$env:GITHUB_REPOSITORY" --dir $pkg --pattern "librashader.dll"
+          gh release download "$env:LIBRASHADER_RELEASE" --repo "$env:GITHUB_REPOSITORY" --dir "$pkg\licenses" --pattern "librashader-LICENSE.md"
+
+          Invoke-WebRequest -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip" -OutFile dxc.zip
+          Expand-Archive -Path dxc.zip -DestinationPath .\dxc
+          Copy-Item "dxc\bin\x64\dxcompiler.dll", "dxc\bin\x64\dxil.dll" $pkg
+
+          @"
+          Ymir ${{ needs.prepare.outputs.tag }} with RetroArch slang shaders
+          Unofficial build, not supported by the Ymir developers.
+          Based on the official Ymir ${{ needs.prepare.outputs.tag }} release, with the shader commits from housello/Ymir
+          (exact source on the release page).
+
+          Shaders: Settings > Video > Shaders. "Download shaders" fetches the libretro slang shader collection
+          into <profile>/shaders/slang; pick a .slangp preset with "...".
+          Shaders work with the graphics backends this Ymir version supports (Direct3D 12, SDL Renderer;
+          Vulkan when the Ymir version has a Vulkan backend).
+          librashader.dll is librashader 0.12.1 built without Direct3D 9 (MPL-2.0).
+          No BIOS included.
+          "@ | Set-Content "$pkg\README.txt" -Encoding utf8
+
+          Compress-Archive -Path "$pkg\*" -DestinationPath "Ymir-${{ needs.prepare.outputs.tag }}-shaders-win64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ymir-shaders-win64
+          path: Ymir-*-shaders-win64.zip
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: [prepare, build-windows]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/artifacts
+
+      # Recreate the exact commits that were built and keep them as shaders-release
+      - name: Push shaders-release branch
+        id: push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TAG_SHA="${{ needs.prepare.outputs.tag-sha }}"
+          git fetch --no-tags "$UPSTREAM" "$TAG_SHA"
+          git checkout -q --detach "$TAG_SHA"
+          git am --3way "${{ runner.temp }}/artifacts/patch/shaders.patch"
+          git push --force origin HEAD:refs/heads/shaders-release
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        run: |
+          UPTAG="${{ needs.prepare.outputs.tag }}"
+          TAG="$UPTAG-shaders"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            TAG="$TAG-r$GITHUB_RUN_NUMBER"
+          fi
+          SRC="${{ steps.push.outputs.sha }}"
+          cat > notes.md <<EOF
+          Official [Ymir $UPTAG](https://github.com/ymir-emu/Ymir/releases/tag/$UPTAG) with RetroArch slang shader support (commits from the \`${{ needs.prepare.outputs.source }}\` branch).
+
+          Unofficial build, not supported by the Ymir developers. Shaders: Settings > Video > Shaders; use "Download shaders" to get the libretro slang shader collection.
+
+          Source: the release tag points at commit $SRC (branch \`shaders-release\`): Ymir $UPTAG plus the shader commits.
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SRC" --title "Ymir $UPTAG + slang shaders" \
+            --notes-file notes.md "${{ runner.temp }}"/artifacts/ymir-shaders-win64/*.zip
+
+      - name: Close resolved issues
+        run: |
+          for TITLE in "Shaders do not apply on Ymir ${{ needs.prepare.outputs.tag }}" "Shaders release build failed"; do
+            for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq '.[].number'); do
+              gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Resolved by a successful release build."
+            done
+          done
+
+  report-build-failure:
+    name: Report build failure
+    needs: [prepare, build-windows]
+    if: failure() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Open issue
+        run: |
+          TITLE="Shaders release build failed"
+          BODY="The shader commits (from \`${{ needs.prepare.outputs.source }}\`) applied on Ymir ${{ needs.prepare.outputs.tag }}, but the Windows build failed, so nothing was released. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
+          fi
